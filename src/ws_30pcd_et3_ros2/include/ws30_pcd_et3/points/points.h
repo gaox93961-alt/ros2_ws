@@ -2,6 +2,8 @@
 #define _POINTS_H_
 
 #include "../main.h"
+#include <fstream>
+#include <filesystem>
 
 #define POINT_DATA_LEN 54000
 
@@ -41,6 +43,13 @@ namespace wr_scan
 		~PointCloudPublisher()
 		{
 			sendDataToServer("stop,points");
+			// 释放点云数据内存
+			if (input_data_cloud_a_ != NULL) {
+				free(input_data_cloud_a_);
+			}
+			if (input_data_cloud_b_ != NULL) {
+				free(input_data_cloud_b_);
+			}
 		}
 
 	private:
@@ -118,6 +127,39 @@ namespace wr_scan
 			}
 		}
 
+		// 保存点云为bin文件 (x, y, z, intensity 格式)
+		void savePointCloudToBin(const pcl::PointCloud<pcl::PointXYZI>& cloud, const std::string& filename)
+		{
+			std::ofstream output_file(filename, std::ios::binary);
+			if (!output_file.is_open()) {
+				RCLCPP_ERROR(this->get_logger(), "无法打开文件 '%s' 进行写入", filename.c_str());
+				return;
+			}
+
+			// 只保存有效的点（非无穷/非NaN）
+			std::vector<float> buffer;
+			buffer.reserve(cloud.points.size() * 4);
+
+			size_t valid_points = 0;
+			for (const auto& point : cloud.points) {
+				// 跳过无效点
+				if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) {
+					continue;
+				}
+				buffer.push_back(point.x);
+				buffer.push_back(point.y);
+				buffer.push_back(point.z);
+				buffer.push_back(point.intensity);
+				++valid_points;
+			}
+
+			output_file.write(reinterpret_cast<const char*>(buffer.data()), 
+							static_cast<std::streamsize>(buffer.size() * sizeof(float)));
+			output_file.close();
+
+			RCLCPP_INFO(this->get_logger(), "已保存点云到 '%s' (有效点数: %zu)", filename.c_str(), valid_points);
+		}
+
 		void pubPoints() // 发布点云数据
 		{
 			pcl::PointCloud<pcl::PointXYZI> cloud;
@@ -163,6 +205,20 @@ namespace wr_scan
 					msg2.header.stamp.sec = points_time_sec_;
 					msg2.header.stamp.nanosec = points_time_nsec_;
 					points_publisher_->publish(msg2); // 现在msg2包含了点云数据，可以发布或者处理
+				}
+
+				// 如果还没有保存过bin文件，保存第一帧
+				if (!bin_saved_)
+				{
+					// 创建输出目录
+					std::filesystem::create_directories(output_dir_);
+					
+					// 生成文件名: 使用时间戳
+					std::string filename = output_dir_ + "/frame_" + std::to_string(points_time_sec_) + ".bin";
+					savePointCloudToBin(cloud, filename);
+					
+					bin_saved_ = true; // 标记已保存，后续帧不再保存
+					RCLCPP_INFO(this->get_logger(), "第一帧点云已保存为bin文件，后续帧将继续发布但不保存");
 				}
 				lable_data_ = 0;
 			}
@@ -217,6 +273,10 @@ namespace wr_scan
 
 		int lable_data_ = 0;	  // 标签
 		bool use_a_or_b_ = false; // 标志位
+		
+		// bin文件保存相关
+		bool bin_saved_ = false;				// 是否已经保存过bin文件
+		std::string output_dir_ = "output";	// 输出目录
 	};
 }
 
